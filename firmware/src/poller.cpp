@@ -227,6 +227,15 @@ static uint8_t           g_dbgHiPrinted = 0;
 // Request padding bytes 3..7: 0x00 (default) or 0x55 ('z' toggles).
 static uint8_t           g_pad = 0x00;
 
+// 29-bit OBD (ISO 15765-4 CAN 29/500): functional 0x18DB33F1, physical ECM
+// 0x18DA10F1, replies 0x18DAF1xx. 'x' toggles; 'a' still picks func/phys.
+static bool g_ext = false;
+
+void pollerToggleExt() {
+  g_ext = !g_ext;
+  Serial.printf("-- poll ids now %s --\n", g_ext ? "29-bit" : "11-bit");
+}
+
 void pollerTogglePad() {
   g_pad = g_pad ? 0x00 : 0x55;
   Serial.printf("-- poll request padding now 0x%02X --\n", g_pad);
@@ -292,7 +301,12 @@ void pollerTick() {
   if (i < 0) return;
 
   twai_message_t tx = {};
-  tx.identifier       = g_reqId;
+  if (g_ext) {
+    tx.extd       = 1;
+    tx.identifier = (g_reqId == OBD_REQ_ID_FUNCTIONAL) ? 0x18DB33F1u : 0x18DA10F1u;
+  } else {
+    tx.identifier = g_reqId;
+  }
   tx.data_length_code = 8;
   tx.data[0] = 0x02;
   tx.data[1] = g_sched.plan.e[i].mode;
@@ -368,9 +382,9 @@ void pollerPrintDebug() {
   Serial.printf("%s%s\n", line, any ? "" : " none");
   const uint32_t nowMs = millis(), tot = g_dbgTotal;
   const uint32_t dt = nowMs - g_dbgTotalLastMs;
-  Serial.printf("-- rx total %lu (%lu fps) | pad 0x%02X\n", (unsigned long)tot,
+  Serial.printf("-- rx total %lu (%lu fps) | pad 0x%02X | %s\n", (unsigned long)tot,
                 dt ? (unsigned long)((tot - g_dbgTotalLast) * 1000UL / dt) : 0UL,
-                g_pad);
+                g_pad, g_ext ? "29-bit" : "11-bit");
   g_dbgTotalLast = tot;
   g_dbgTotalLastMs = nowMs;
   const uint8_t hn = g_dbgHiN;

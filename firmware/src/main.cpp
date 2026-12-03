@@ -496,6 +496,10 @@ static void handleKeys() {
         if (g_mode == MODE_POLL) pollerTogglePad();
         else Serial.println("-- 'z' (pad 00/55) works in POLL only --");
         break;
+      case 'x': case 'X':
+        if (g_mode == MODE_POLL) pollerToggleExt();
+        else Serial.println("-- 'x' (11/29-bit) works in POLL only --");
+        break;
       case 'c': case 'C':
         snifferClearMarks();
         Serial.println("-- marks cleared, baseline re-taken --");

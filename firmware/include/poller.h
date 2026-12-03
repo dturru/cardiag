@@ -57,6 +57,9 @@ void pollerToggleReqId();
 // Serial key 'z' in MODE_POLL: request padding 0x00 <-> 0x55. Boots 0x00.
 void pollerTogglePad();
 
+// Serial key 'x' in MODE_POLL: 11-bit <-> 29-bit request ids. Boots 11-bit.
+void pollerToggleExt();
+
 // True once any plan entry has been answered since the last pollerEnter().
 bool pollerAnyReply();
 
