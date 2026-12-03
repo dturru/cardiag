@@ -211,6 +211,36 @@ static void handleSession(WebServer &srv) {
         "\"pollplan\":{\"hash\":null,\"entries\":0,\"source\":\"none\"},");
   }
 
+  // OBD addressing (obdaddr.h). protocol = what MODE_POLL transmits now;
+  // state detecting|locked|manual; source nvs|detected|manual; responders =
+  // full reply ids, slot order (a bookend's ecu byte indexes this list in
+  // 29-bit mode). stored = the NVS lock, null if none. ~200 B worst case.
+  {
+    const ObdDetect &d = pollerObd();
+    const ObdAddr &st = pollerObdStored();
+    n = jsonAppend(buf, sizeof(buf), n,
+        "\"obd\":{\"protocol\":\"%s\",\"state\":\"%s\",\"source\":\"%s\","
+        "\"both_answered\":%s,\"switches\":%u,\"responders\":[",
+        obdProtoName(d.a.proto),
+        d.manual ? "manual" : d.locked ? "locked" : "detecting",
+        d.manual ? "manual" : d.fromNvs ? "nvs" : "detected",
+        d.bothSeen ? "true" : "false", (unsigned)d.switches);
+    for (uint8_t i = 0; i < d.a.n; i++)
+      n = jsonAppend(buf, sizeof(buf), n, "%s\"%lX\"", i ? "," : "",
+                     (unsigned long)obdRespId(d.a.proto, d.a.resp[i]));
+    n = jsonAppend(buf, sizeof(buf), n, "],\"stored\":");
+    if (st.proto) {
+      n = jsonAppend(buf, sizeof(buf), n, "{\"protocol\":\"%s\",\"responders\":[",
+                     obdProtoName(st.proto));
+      for (uint8_t i = 0; i < st.n; i++)
+        n = jsonAppend(buf, sizeof(buf), n, "%s\"%lX\"", i ? "," : "",
+                       (unsigned long)obdRespId(st.proto, st.resp[i]));
+      n = jsonAppend(buf, sizeof(buf), n, "]}},");
+    } else {
+      n = jsonAppend(buf, sizeof(buf), n, "null},");
+    }
+  }
+
   // Retention is MEASURED, not assumed: distinct ids counted at runtime, so the
   // projection is right for this car without a code change -- and will be right
   // for the BMW too, which will have a different id count.

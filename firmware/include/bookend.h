@@ -27,7 +27,9 @@
 //                                            u16 value, u16 min, u16 max}
 //   flags          bit0 complete | bit1 truncated (time budget OR a cap)
 //                  | bit2 no-response (ECU 0 gave no Mode 01 PID 01 reply)
-// ecu = response CAN id - 0x7E8 (0 = engine). Entries are NOT de-duplicated
+// ecu = responder slot (obdaddr.h obdAddrSlot). 11-bit: response CAN id -
+// 0x7E8 (0 = engine). 29-bit: index in the session's responder list
+// (/api/v1/session obd.responders), 0 = the first responder heard. Entries are NOT de-duplicated
 // across ECUs. A DTC u16 is the two bytes as received, high byte first on the
 // wire: dtc = b0 << 8 | b1, then stored little-endian like every other u16.
 // The file starts with a 16 B header like CDGS:
@@ -37,6 +39,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+#include "obdaddr.h"
 
 #define HUB_REC_BOOKEND        3
 #define BOOKEND_VERSION        1
@@ -131,9 +135,9 @@ IsoTpEv isoTpFeed(IsoTpRx &r, const uint8_t *data, uint8_t dlc);
 
 // ---------------------------------------------------------------------------
 // Sequencer. Non-blocking: the caller polls it for the next action and feeds
-// it every frame from 0x7E8..0x7EF. One request in flight. Hard deadline.
+// it every OBD reply frame (obdaddr.h). One request in flight. Hard deadline.
 // ---------------------------------------------------------------------------
-#define BOOKEND_RESPONDERS 8          // 0x7E8..0x7EF
+#define BOOKEND_RESPONDERS OBD_MAX_RESPONDERS   // 0x7E8..0x7EF / 8 learned
 
 struct BookendTiming {
   uint32_t quietMs;     // a request is answered once this long passes with
@@ -150,6 +154,7 @@ enum BookendAct : uint8_t {
 
 struct BookendTx {
   uint32_t id;
+  bool     extd;        // 29-bit id
   uint8_t  data[8];
 };
 
@@ -159,6 +164,7 @@ enum BookendStep : uint8_t {
 
 struct BookendSeq {
   BookendData   d;
+  ObdAddr       addr;             // protocol + responders (learns new ones)
   BookendTiming t;
   uint32_t      deadline;
   uint8_t       step;
@@ -178,12 +184,16 @@ struct BookendSeq {
   bool          finished;
 };
 
+// addr: the locked protocol + responders; nullptr = 11-bit. Requests go to
+// the functional id, Flow Control to the responder's physical id.
 void bookendSeqStart(BookendSeq &s, uint8_t kind, uint32_t now,
-                     uint32_t budgetMs, const BookendTiming &t);
+                     uint32_t budgetMs, const BookendTiming &t,
+                     const ObdAddr *addr = nullptr);
 BookendAct bookendSeqPoll(BookendSeq &s, uint32_t now, BookendTx *out);
-// Offer one received frame (any id; non-OBD ids are ignored).
+// Offer one received frame (any id; non-OBD ids and replies in the other
+// protocol are ignored).
 void bookendSeqOnFrame(BookendSeq &s, uint32_t id, const uint8_t *data,
-                       uint8_t dlc, uint32_t now);
+                       uint8_t dlc, uint32_t now, bool extd = false);
 // The caller could not transmit (gate shut, driver busy): the sequence ends
 // as out of time -- whatever was read is kept.
 void bookendSeqTxFailed(BookendSeq &s);

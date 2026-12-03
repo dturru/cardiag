@@ -197,9 +197,14 @@ static bool midSupported(const BookendSeq &s, unsigned mid) {
 }
 
 void bookendSeqStart(BookendSeq &s, uint8_t kind, uint32_t now,
-                     uint32_t budgetMs, const BookendTiming &t) {
+                     uint32_t budgetMs, const BookendTiming &t,
+                     const ObdAddr *addr) {
   memset(&s, 0, sizeof(s));
   bookendInit(s.d, kind);
+  if (addr && (addr->proto == OBD_PROTO_11 || addr->proto == OBD_PROTO_29))
+    s.addr = *addr;
+  else
+    s.addr.proto = OBD_PROTO_11;
   s.t = t;
   s.deadline = now + budgetMs;
   s.step = BK_S_PID01;
@@ -243,7 +248,8 @@ static void stepDone(BookendSeq &s) {
 static void request(BookendSeq &s, uint8_t mode, int pid, uint32_t now,
                     BookendTx *out) {
   memset(out, 0, sizeof(*out));
-  out->id = 0x7DF;
+  out->id = obdFuncReqId(s.addr.proto);
+  out->extd = obdReqExtd(s.addr.proto);
   memset(out->data, 0x55, 8);
   if (pid >= 0) {
     out->data[0] = 0x02;
@@ -271,7 +277,9 @@ BookendAct bookendSeqPoll(BookendSeq &s, uint32_t now, BookendTx *out) {
     while (!(s.fcPending & (1u << i))) i++;
     s.fcPending &= (uint8_t)~(1u << i);
     memset(out->data, 0x55, 8);
-    out->id = 0x7E0u + i;          // the responder's physical request id
+    // The responder's physical request id: 0x7E0+i / 0x18DAxxF1.
+    out->id = obdPhysReqId(s.addr.proto, obdAddrOf(s.addr, i));
+    out->extd = obdReqExtd(s.addr.proto);
     out->data[0] = 0x30;           // CTS
     out->data[1] = 0x00;           // block size: all remaining
     out->data[2] = 0x00;           // STmin: as fast as you like
@@ -330,7 +338,7 @@ static void handleMessage(BookendSeq &s, uint8_t ecu, const uint8_t *p,
   s.any = true;
   switch (s.step) {
     case BK_S_PID01:
-      // ECU 0 (0x7E8) only: other modules' MIL/readiness bytes are not the
+      // ECU 0 (0x7E8 / first 29-bit responder) only: other modules' MIL/readiness bytes are not the
       // engine's, and mixing them would be wrong whichever answered first.
       if (ecu == 0 && !s.pid01Ecu0 && bookendParsePid01(s.d, p, n))
         s.pid01Ecu0 = true;
@@ -347,9 +355,12 @@ static void handleMessage(BookendSeq &s, uint8_t ecu, const uint8_t *p,
 }
 
 void bookendSeqOnFrame(BookendSeq &s, uint32_t id, const uint8_t *data,
-                       uint8_t dlc, uint32_t now) {
-  if (!s.inflight || s.finished || id < 0x7E8 || id > 0x7EF) return;
-  const int i = (int)(id - 0x7E8);
+                       uint8_t dlc, uint32_t now, bool extd) {
+  if (!s.inflight || s.finished) return;
+  uint8_t a = 0;
+  if (obdRespClassify(id, extd, &a) != s.addr.proto) return;
+  const int i = obdAddrSlot(s.addr, a, true);
+  if (i < 0 || i >= BOOKEND_RESPONDERS) return;
   s.lastRxMs = now;
   switch (isoTpFeed(s.rx[i], data, dlc)) {
     case ISOTP_NEED_FC: s.fcPending |= (uint8_t)(1u << i); break;
