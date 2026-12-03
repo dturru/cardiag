@@ -397,7 +397,7 @@ static void printHelp() {
   Serial.println();
   Serial.println("keys:  1 listen   2 sniff   3 selftest*   4 poll*   (* transmits, asks to confirm)");
   Serial.println("       c clear marks   p pause   r reset table   w wifi ap   h help");
-  Serial.println("       a (POLL) toggle request id 0x7DF <-> 0x7E0");
+  Serial.println("       a (POLL) toggle request id 0x7DF <-> 0x7E0   z (POLL) pad 00 <-> 55");
   Serial.println("       l start/stop change log   k clear change log");
   Serial.println("       :cred help   hub-link credentials (NVS)");
   Serial.println("button: short press cycles LISTEN <-> SNIFF (passive modes only)");
@@ -491,6 +491,10 @@ static void handleKeys() {
       case 'a': case 'A':
         if (g_mode == MODE_POLL) pollerToggleReqId();
         else Serial.println("-- 'a' (0x7DF/0x7E0) works in POLL only --");
+        break;
+      case 'z': case 'Z':
+        if (g_mode == MODE_POLL) pollerTogglePad();
+        else Serial.println("-- 'z' (pad 00/55) works in POLL only --");
         break;
       case 'c': case 'C':
         snifferClearMarks();

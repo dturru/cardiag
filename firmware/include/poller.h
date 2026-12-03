@@ -54,6 +54,9 @@ void pollerPrintDebug();
 // (physical). Not persisted; boots functional.
 void pollerToggleReqId();
 
+// Serial key 'z' in MODE_POLL: request padding 0x00 <-> 0x55. Boots 0x00.
+void pollerTogglePad();
+
 // True once any plan entry has been answered since the last pollerEnter().
 bool pollerAnyReply();
 

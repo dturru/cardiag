@@ -216,6 +216,21 @@ static volatile uint32_t g_ownTx = 0;
 static PollFrame         g_dbgFirst[3];
 static volatile uint8_t  g_dbgFirstN = 0;
 static uint8_t           g_dbgFirstPrinted = 0;
+// Every RX frame in POLL (proves canTask is receiving), and the first 20
+// frames with id >= 0x700 or a 29-bit id, whatever they are.
+static volatile uint32_t g_dbgTotal = 0;
+static uint32_t          g_dbgTotalLast = 0, g_dbgTotalLastMs = 0;
+struct HiFrame { uint32_t id; uint8_t extd, dlc, data[8]; uint32_t ms; };
+static HiFrame           g_dbgHi[20];
+static volatile uint8_t  g_dbgHiN = 0;
+static uint8_t           g_dbgHiPrinted = 0;
+// Request padding bytes 3..7: 0x00 (default) or 0x55 ('z' toggles).
+static uint8_t           g_pad = 0x00;
+
+void pollerTogglePad() {
+  g_pad = g_pad ? 0x00 : 0x55;
+  Serial.printf("-- poll request padding now 0x%02X --\n", g_pad);
+}
 
 void pollerToggleReqId() {
   g_reqId = (g_reqId == OBD_REQ_ID_FUNCTIONAL) ? 0x7E0u : OBD_REQ_ID_FUNCTIONAL;
@@ -224,6 +239,20 @@ void pollerToggleReqId() {
 }
 
 void pollerNoteFrame(const twai_message_t &rx) {
+  g_dbgTotal++;
+  // >= 0x700, not 0x600: the Civic broadcasts 0x6C1 every 300 ms and would
+  // fill all 20 slots in 6 s.
+  if (rx.extd || rx.identifier >= 0x700) {
+    const uint8_t n = g_dbgHiN;
+    if (n < 20) {
+      g_dbgHi[n].id = rx.identifier;
+      g_dbgHi[n].extd = rx.extd;
+      g_dbgHi[n].dlc = rx.data_length_code > 8 ? 8 : rx.data_length_code;
+      memcpy(g_dbgHi[n].data, rx.data, 8);
+      g_dbgHi[n].ms = millis();
+      g_dbgHiN = n + 1;
+    }
+  }
   if (!rx.extd && rx.identifier >= 0x7E0 && rx.identifier <= 0x7EF) {
     g_dbgCount[rx.identifier - 0x7E0]++;
     const uint8_t n = g_dbgFirstN;
@@ -268,7 +297,7 @@ void pollerTick() {
   tx.data[0] = 0x02;
   tx.data[1] = g_sched.plan.e[i].mode;
   tx.data[2] = g_sched.plan.e[i].pid;
-  tx.data[3] = tx.data[4] = tx.data[5] = tx.data[6] = tx.data[7] = 0x55;
+  tx.data[3] = tx.data[4] = tx.data[5] = tx.data[6] = tx.data[7] = g_pad;
 
   // Zero ticks: a full TX queue is a failed send, never a wait. The gate
   // (cantx.h) refuses while the ignition is off.
@@ -337,6 +366,22 @@ void pollerPrintDebug() {
                   (unsigned long)c);
   }
   Serial.printf("%s%s\n", line, any ? "" : " none");
+  const uint32_t nowMs = millis(), tot = g_dbgTotal;
+  const uint32_t dt = nowMs - g_dbgTotalLastMs;
+  Serial.printf("-- rx total %lu (%lu fps) | pad 0x%02X\n", (unsigned long)tot,
+                dt ? (unsigned long)((tot - g_dbgTotalLast) * 1000UL / dt) : 0UL,
+                g_pad);
+  g_dbgTotalLast = tot;
+  g_dbgTotalLastMs = nowMs;
+  const uint8_t hn = g_dbgHiN;
+  while (g_dbgHiPrinted < hn) {
+    const HiFrame &h = g_dbgHi[g_dbgHiPrinted++];
+    Serial.printf("-- hi #%u @%lu: %s%0*lX [%u]", (unsigned)g_dbgHiPrinted,
+                  (unsigned long)h.ms, h.extd ? "x" : "", h.extd ? 8 : 3,
+                  (unsigned long)h.id, (unsigned)h.dlc);
+    for (uint8_t b = 0; b < h.dlc; b++) Serial.printf(" %02X", h.data[b]);
+    Serial.println();
+  }
   const uint8_t n = g_dbgFirstN;
   while (g_dbgFirstPrinted < n) {
     const PollFrame &f = g_dbgFirst[g_dbgFirstPrinted++];
