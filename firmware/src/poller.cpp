@@ -204,7 +204,36 @@ void pollerExit() {
   g_active = false;
 }
 
+// --- Civic poll debug -------------------------------------------------------
+// Request id for the plan: functional 0x7DF or physical 0x7E0 ('a' toggles).
+static uint32_t g_reqId = OBD_REQ_ID_FUNCTIONAL;
+// RX frames seen per id in 0x7E0..0x7EF (requests from another tester AND
+// replies). Our own transmits are not received back, so they are counted
+// separately in g_ownTx. Written by canTask, read by loop().
+static volatile uint32_t g_dbgCount[16] = {};
+static volatile uint32_t g_ownTx = 0;
+// First 3 raw frames in the range: canTask fills, loop() prints.
+static PollFrame         g_dbgFirst[3];
+static volatile uint8_t  g_dbgFirstN = 0;
+static uint8_t           g_dbgFirstPrinted = 0;
+
+void pollerToggleReqId() {
+  g_reqId = (g_reqId == OBD_REQ_ID_FUNCTIONAL) ? 0x7E0u : OBD_REQ_ID_FUNCTIONAL;
+  Serial.printf("-- poll request id now 0x%03lX (%s) --\n", (unsigned long)g_reqId,
+                g_reqId == OBD_REQ_ID_FUNCTIONAL ? "functional" : "physical ECM");
+}
+
 void pollerNoteFrame(const twai_message_t &rx) {
+  if (!rx.extd && rx.identifier >= 0x7E0 && rx.identifier <= 0x7EF) {
+    g_dbgCount[rx.identifier - 0x7E0]++;
+    const uint8_t n = g_dbgFirstN;
+    if (n < 3) {
+      g_dbgFirst[n].id = rx.identifier;
+      g_dbgFirst[n].dlc = rx.data_length_code > 8 ? 8 : rx.data_length_code;
+      memcpy(g_dbgFirst[n].data, rx.data, 8);
+      g_dbgFirstN = n + 1;                 // publish after the copy
+    }
+  }
   if (!g_active || !g_q || rx.extd) return;
   if (rx.identifier < OBD_RESP_ID_FIRST || rx.identifier > OBD_RESP_ID_LAST) return;
   PollFrame f;
@@ -234,7 +263,7 @@ void pollerTick() {
   if (i < 0) return;
 
   twai_message_t tx = {};
-  tx.identifier       = OBD_REQ_ID_FUNCTIONAL;
+  tx.identifier       = g_reqId;
   tx.data_length_code = 8;
   tx.data[0] = 0x02;
   tx.data[1] = g_sched.plan.e[i].mode;
@@ -243,7 +272,7 @@ void pollerTick() {
 
   // Zero ticks: a full TX queue is a failed send, never a wait. The gate
   // (cantx.h) refuses while the ignition is off.
-  if (canTransmit(&tx, 0) == ESP_OK) pollSchedSent(g_sched, i, now);
+  if (canTransmit(&tx, 0) == ESP_OK) { pollSchedSent(g_sched, i, now); g_ownTx++; }
   else pollSchedTxFailed(g_sched, i, now);
 }
 
@@ -274,7 +303,52 @@ void    pollerHash(char out[POLL_HASH_HEX + 1]) { pollPlanHash(g_plan, out); }
 bool    pollerAnyReply() { return g_active && g_sched.anyOk; }
 uint32_t pollerRxDropped() { return g_rxDropped; }
 
+static const char *twaiStateName(twai_state_t s) {
+  switch (s) {
+    case TWAI_STATE_STOPPED:    return "STOPPED";
+    case TWAI_STATE_RUNNING:    return "RUNNING";
+    case TWAI_STATE_BUS_OFF:    return "BUS_OFF";
+    case TWAI_STATE_RECOVERING: return "RECOVERING";
+    default:                    return "?";
+  }
+}
+
+void pollerPrintDebug() {
+  twai_status_info_t st = {};
+  if (twai_get_status_info(&st) != ESP_OK) {
+    Serial.println("-- twai: status unavailable");
+  } else {
+    Serial.printf("-- twai %s tec=%lu rec=%lu tx_q=%lu tx_fail=%lu bus_err=%lu "
+                  "arb_lost=%lu | req 0x%03lX own_tx=%lu\n",
+                  twaiStateName(st.state), (unsigned long)st.tx_error_counter,
+                  (unsigned long)st.rx_error_counter, (unsigned long)st.msgs_to_tx,
+                  (unsigned long)st.tx_failed_count, (unsigned long)st.bus_error_count,
+                  (unsigned long)st.arb_lost_count, (unsigned long)g_reqId,
+                  (unsigned long)g_ownTx);
+  }
+  char line[200];
+  int k = snprintf(line, sizeof(line), "-- 7Ex rx:");
+  bool any = false;
+  for (int i = 0; i < 16 && k < (int)sizeof(line) - 16; i++) {
+    const uint32_t c = g_dbgCount[i];
+    if (!c) continue;
+    any = true;
+    k += snprintf(line + k, sizeof(line) - k, " %03X=%lu", 0x7E0 + i,
+                  (unsigned long)c);
+  }
+  Serial.printf("%s%s\n", line, any ? "" : " none");
+  const uint8_t n = g_dbgFirstN;
+  while (g_dbgFirstPrinted < n) {
+    const PollFrame &f = g_dbgFirst[g_dbgFirstPrinted++];
+    Serial.printf("-- 7Ex first #%u: %03lX [%u]", (unsigned)g_dbgFirstPrinted,
+                  (unsigned long)f.id, (unsigned)f.dlc);
+    for (uint8_t b = 0; b < f.dlc; b++) Serial.printf(" %02X", f.data[b]);
+    Serial.println();
+  }
+}
+
 void pollerPrintStats() {
+  pollerPrintDebug();
   if (!g_hasPlan) {
     Serial.println("-- MODE_POLL idle: no poll plan");
     return;

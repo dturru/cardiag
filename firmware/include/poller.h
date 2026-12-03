@@ -42,8 +42,17 @@ bool    pollerNvsOk();
 uint8_t pollerEntries();
 void    pollerHash(char out[POLL_HASH_HEX + 1]);
 
-// Serial status line (MODE_POLL stats interval).
+// Serial status line (MODE_POLL stats interval). Starts with the debug lines
+// below.
 void pollerPrintStats();
+
+// Civic poll debug: TWAI status, RX counts per id in 0x7E0..0x7EF, the first
+// 3 raw frames in that range.
+void pollerPrintDebug();
+
+// Serial key 'a' in MODE_POLL: request id 0x7DF (functional) <-> 0x7E0
+// (physical). Not persisted; boots functional.
+void pollerToggleReqId();
 
 // True once any plan entry has been answered since the last pollerEnter().
 bool pollerAnyReply();
