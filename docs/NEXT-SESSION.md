@@ -1,5 +1,29 @@
 # Handoff — next session
 
+## 🚗 F30 FIRST POLL — checklist (OBD addressing is UNVERIFIED on the F30)
+
+MODE_POLL now auto-detects 11-bit (0x7DF → 0x7E8..EF) vs 29-bit (0x18DB33F1 →
+0x18DAF1xx): 11-bit first, switches after 3 timeouts with no reply, persists the
+lock + responders in NVS (`pollplan/obdaddr`), and re-detects if a stored lock
+gets no reply. Civic result for comparison: **29-bit only, ECM 0x18DAF10E**.
+
+1. **Confirm a scanner reads the car first.** If a commercial scanner cannot,
+   nothing below is a logger fault.
+2. **LISTEN before transmitting.** Capture passively (`tools/serial_capture.py`,
+   never a raw serial tool) and note every id ≥ 0x700 **and any 29-bit id** —
+   the "hi" debug lines print the first 20.
+3. **POLL with auto-detect.** Watch for `[poll] protocol LOCKED: <11bit|29bit>,
+   responders: …` / `[poll] no reply in 3 tries: switching to …`.
+4. **Record the protocol and EVERY responder address** — serial line plus
+   `GET /api/v1/session` → `obd` (`protocol`, `state`, `source`, `responders`,
+   `both_answered`, `stored`).
+5. **Fallback if nothing locks:** keys `x` (force 11/29-bit), `a`
+   (functional/physical; physical uses the first LEARNED responder), `z`
+   (pad 00/55), **watching `tec` on the `-- twai` line**. Rising tec = our
+   frames are not ACKed: stop transmitting.
+6. **Log everything to `analysis/<date>-f30-firstpoll/`** (local, not committed).
+
+
 ## 👁 WATCH — SELFTEST bus-off on the bare bench (2026-10-05 twice, 2026-10-06 once)
 
 Overnight SELFTEST runs went **bus-off, seen ~2 h and ~5.5 h after boot**: a

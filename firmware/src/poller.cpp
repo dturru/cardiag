@@ -6,6 +6,7 @@
 #include "poller.h"
 #include "cantx.h"
 #include "obd.h"
+#include "obdaddr.h"
 #include "config.h"
 #include "bookend.h"
 #include "filestore.h"
@@ -17,9 +18,11 @@ static_assert(IGN_OFF_DEBOUNCE_MS > BOOKEND_END_MARGIN_MS + BOOKEND_MIN_START_MS
 
 static const char kNs[]  = "pollplan";
 static const char kKey[] = "plan";
+static const char kAddrKey[] = "obdaddr";   // detected protocol + responders
 
 struct PollFrame {
   uint32_t id;
+  uint8_t extd;
   uint8_t dlc;
   uint8_t data[8];
 };
@@ -33,6 +36,11 @@ static PollSched     g_sched;
 static bool          g_active = false;
 static QueueHandle_t g_q = nullptr;
 static volatile uint32_t g_rxDropped = 0;
+
+// OBD addressing (obdaddr.h). g_stored mirrors the NVS lock: loaded at boot,
+// updated on every successful save (a lock or a new responder).
+static ObdDetect g_det;
+static ObdAddr   g_stored = {};
 
 // Tier C bookends share the one-request-in-flight rule with the plan: while a
 // bookend runs, the plan scheduler waits.
@@ -60,7 +68,34 @@ static void loadNvs() {
       Serial.println("[poll] stored plan fails validation -- ignored");
     }
   }
+  uint8_t ab[OBDADDR_BLOB_MAX];
+  const size_t an = p.isKey(kAddrKey) ? p.getBytesLength(kAddrKey) : 0;
+  if (an && an <= sizeof(ab) && p.getBytes(kAddrKey, ab, an) == an &&
+      !obdAddrDecode(ab, an, &g_stored)) {
+    memset(&g_stored, 0, sizeof(g_stored));
+    Serial.println("[poll] stored OBD addressing fails validation -- ignored");
+  }
   p.end();
+}
+
+static bool saveAddrNvs(const ObdAddr &a) {
+  uint8_t b[OBDADDR_BLOB_MAX];
+  const size_t n = obdAddrEncode(a, b, sizeof(b));
+  Preferences p;
+  if (!n || !p.begin(kNs, false)) return false;
+  const bool ok = p.putBytes(kAddrKey, b, n) == n;
+  p.end();
+  if (ok) g_stored = a;
+  return ok;
+}
+
+static void printAddr(const char *what, const ObdAddr &a) {
+  Serial.printf("[poll] %s %s, responders:", what, obdProtoName(a.proto));
+  if (!a.n) Serial.print(" none");
+  for (uint8_t i = 0; i < a.n; i++)
+    Serial.printf(" %0*lX", a.proto == OBD_PROTO_29 ? 8 : 3,
+                  (unsigned long)obdRespId(a.proto, a.resp[i]));
+  Serial.println();
 }
 
 static bool saveNvs(const PollPlan &plan) {
@@ -89,11 +124,14 @@ void pollerBegin() {
   } else {
     Serial.println("[poll] no poll plan stored (POST /api/v1/pollplan)");
   }
+  if (g_stored.proto) printAddr("stored OBD addressing:", g_stored);
+  else Serial.println("[poll] no stored OBD addressing: will auto-detect");
 }
 
 void pollerEnter() {
   if (g_q) xQueueReset(g_q);
   pollSchedInit(g_sched, g_plan, millis());
+  obdDetectInit(g_det, g_stored.proto ? &g_stored : nullptr);
   g_active = true;
   if (!g_hasPlan) {
     Serial.println("[poll] MODE_POLL IDLE: no poll plan -- nothing will be "
@@ -101,6 +139,9 @@ void pollerEnter() {
     return;
   }
   Serial.printf("[poll] running plan: %u entries\n", (unsigned)g_plan.n);
+  if (g_det.locked) printAddr("addressing from NVS:", g_det.a);
+  else Serial.printf("[poll] addressing: auto-detect, 11-bit first, switch "
+                     "after %u tries\n", (unsigned)OBD_DETECT_TRIES);
   for (uint8_t i = 0; i < g_plan.n; i++)
     Serial.printf("[poll]   mode %02X pid %02X every %lu ms\n",
                   g_plan.e[i].mode, g_plan.e[i].pid,
@@ -130,7 +171,7 @@ static void bookendWrite() {
 }
 
 static void bookendStart(uint8_t kind, uint32_t now, uint32_t budgetMs) {
-  bookendSeqStart(g_bk, kind, now, budgetMs, kBkTiming);
+  bookendSeqStart(g_bk, kind, now, budgetMs, kBkTiming, &g_det.a);
   g_bkActive = true;
   Serial.printf("[bookend] %s: reading 01/01, 03, 07, 06 (budget %lu ms)\n",
                 kindName(kind), (unsigned long)budgetMs);
@@ -186,6 +227,7 @@ static void bookendTick(uint32_t now) {
     if (a == BK_DONE) { bookendWrite(); return; }
     if (a == BK_WAIT) return;
     twai_message_t m = {};
+    m.extd = tx.extd ? 1 : 0;
     m.identifier = tx.id;
     m.data_length_code = 8;
     memcpy(m.data, tx.data, 8);
@@ -205,8 +247,9 @@ void pollerExit() {
 }
 
 // --- Civic poll debug -------------------------------------------------------
-// Request id for the plan: functional 0x7DF or physical 0x7E0 ('a' toggles).
-static uint32_t g_reqId = OBD_REQ_ID_FUNCTIONAL;
+// Plan requests: functional (default) or physical to the first learned
+// responder ('a' toggles). The ids come from the detected protocol.
+static bool g_phys = false;
 // RX frames seen per id in 0x7E0..0x7EF (requests from another tester AND
 // replies). Our own transmits are not received back, so they are counted
 // separately in g_ownTx. Written by canTask, read by loop().
@@ -227,13 +270,13 @@ static uint8_t           g_dbgHiPrinted = 0;
 // Request padding bytes 3..7: 0x00 (default) or 0x55 ('z' toggles).
 static uint8_t           g_pad = 0x00;
 
-// 29-bit OBD (ISO 15765-4 CAN 29/500): functional 0x18DB33F1, physical ECM
-// 0x18DA10F1, replies 0x18DAF1xx. 'x' toggles; 'a' still picks func/phys.
-static bool g_ext = false;
-
+// 'x' forces the other protocol by hand (obdDetectForce): no auto switching
+// and nothing persisted until MODE_POLL is entered again.
 void pollerToggleExt() {
-  g_ext = !g_ext;
-  Serial.printf("-- poll ids now %s --\n", g_ext ? "29-bit" : "11-bit");
+  obdDetectForce(g_det, g_det.a.proto == OBD_PROTO_29 ? OBD_PROTO_11 : OBD_PROTO_29);
+  if (g_q) xQueueReset(g_q);
+  Serial.printf("-- poll ids now %s (manual; re-enter POLL for auto-detect) --\n",
+                g_det.a.proto == OBD_PROTO_29 ? "29-bit" : "11-bit");
 }
 
 void pollerTogglePad() {
@@ -241,10 +284,19 @@ void pollerTogglePad() {
   Serial.printf("-- poll request padding now 0x%02X --\n", g_pad);
 }
 
+// Physical goes to the first LEARNED responder (Civic ECM 0x18DA0EF1). With
+// none learned there is no address to use: functional is sent and said so.
+static uint32_t planReqId() {
+  const ObdAddr &a = g_det.a;
+  if (g_phys && a.n) return obdPhysReqId(a.proto, a.resp[0]);
+  return obdFuncReqId(a.proto);
+}
+
 void pollerToggleReqId() {
-  g_reqId = (g_reqId == OBD_REQ_ID_FUNCTIONAL) ? 0x7E0u : OBD_REQ_ID_FUNCTIONAL;
-  Serial.printf("-- poll request id now 0x%03lX (%s) --\n", (unsigned long)g_reqId,
-                g_reqId == OBD_REQ_ID_FUNCTIONAL ? "functional" : "physical ECM");
+  g_phys = !g_phys;
+  Serial.printf("-- poll requests now %s, id 0x%lX%s --\n",
+                g_phys ? "physical" : "functional", (unsigned long)planReqId(),
+                g_phys && !g_det.a.n ? " (no responder learned yet: functional)" : "");
 }
 
 void pollerNoteFrame(const twai_message_t &rx) {
@@ -272,10 +324,13 @@ void pollerNoteFrame(const twai_message_t &rx) {
       g_dbgFirstN = n + 1;                 // publish after the copy
     }
   }
-  if (!g_active || !g_q || rx.extd) return;
-  if (rx.identifier < OBD_RESP_ID_FIRST || rx.identifier > OBD_RESP_ID_LAST) return;
+  // OBD replies in EITHER protocol: 0x7E8..0x7EF and 0x18DAF1xx. Which one
+  // counts is decided in loop() (obdDetectAccepts), not here.
+  if (!g_active || !g_q) return;
+  if (obdRespClassify(rx.identifier, rx.extd, nullptr) == OBD_PROTO_NONE) return;
   PollFrame f;
   f.id = rx.identifier;
+  f.extd = rx.extd ? 1 : 0;
   f.dlc = rx.data_length_code > 8 ? 8 : rx.data_length_code;
   memcpy(f.data, rx.data, 8);
   if (xQueueSend(g_q, &f, 0) != pdTRUE) g_rxDropped++;
@@ -287,26 +342,54 @@ void pollerTick() {
 
   PollFrame f;
   while (g_q && xQueueReceive(g_q, &f, 0) == pdTRUE) {
-    if (g_bkActive) bookendSeqOnFrame(g_bk, f.id, f.data, f.dlc, now);
-    else pollSchedOnFrame(g_sched, f.data, f.dlc, now, nullptr, nullptr);
+    if (g_bkActive) {
+      bookendSeqOnFrame(g_bk, f.id, f.data, f.dlc, now, f.extd);
+      continue;
+    }
+    uint8_t addr = 0;
+    const uint8_t fp = obdRespClassify(f.id, f.extd, &addr);
+    const bool wasBoth = g_det.bothSeen;
+    if (!obdDetectAccepts(g_det, fp)) {
+      if (!wasBoth)
+        Serial.printf("[poll] BOTH protocols answer: %s reply %lX ignored, "
+                      "staying on %s\n", obdProtoName(fp), (unsigned long)f.id,
+                      obdProtoName(g_det.a.proto));
+      continue;
+    }
+    if (pollSchedOnFrame(g_sched, f.data, f.dlc, now, nullptr, nullptr) ==
+        POLL_RX_IGNORED)
+      continue;
+    switch (obdDetectOnReply(g_det, fp, addr)) {
+      case OBD_DET_LOCKED:
+        printAddr("protocol LOCKED:", g_det.a);
+        if (!g_det.manual && !saveAddrNvs(g_det.a))
+          Serial.println("[poll] OBD addressing NVS write FAILED");
+        break;
+      case OBD_DET_LEARNED:
+        printAddr("new responder:", g_det.a);
+        if (!g_det.manual) saveAddrNvs(g_det.a);
+        break;
+      default: break;
+    }
   }
 
   if (g_hasPlan) bookendTriggers(now);
   if (g_bkActive) { bookendTick(now); return; }
 
-  pollSchedCheckTimeout(g_sched, now, OBD_RESPONSE_TIMEOUT_MS,
-                        POLL_BACKOFF_MAX_MS);
+  if (pollSchedCheckTimeout(g_sched, now, OBD_RESPONSE_TIMEOUT_MS,
+                            POLL_BACKOFF_MAX_MS) &&
+      obdDetectTimeout(g_det, OBD_DETECT_TRIES) == OBD_DET_SWITCHED) {
+    Serial.printf("[poll] no reply in %u tries: switching to %s (%s 0x%lX)\n",
+                  (unsigned)OBD_DETECT_TRIES, obdProtoName(g_det.a.proto),
+                  "functional", (unsigned long)obdFuncReqId(g_det.a.proto));
+  }
 
   const int i = pollSchedPick(g_sched, now, OBD_INTER_REQUEST_MS);
   if (i < 0) return;
 
   twai_message_t tx = {};
-  if (g_ext) {
-    tx.extd       = 1;
-    tx.identifier = (g_reqId == OBD_REQ_ID_FUNCTIONAL) ? 0x18DB33F1u : 0x18DA10F1u;
-  } else {
-    tx.identifier = g_reqId;
-  }
+  tx.extd       = obdReqExtd(g_det.a.proto) ? 1 : 0;
+  tx.identifier = planReqId();
   tx.data_length_code = 8;
   tx.data[0] = 0x02;
   tx.data[1] = g_sched.plan.e[i].mode;
@@ -344,6 +427,8 @@ bool    pollerNvsOk() { return g_nvsOk; }
 uint8_t pollerEntries() { return g_hasPlan ? g_plan.n : 0; }
 void    pollerHash(char out[POLL_HASH_HEX + 1]) { pollPlanHash(g_plan, out); }
 bool    pollerAnyReply() { return g_active && g_sched.anyOk; }
+const ObdDetect &pollerObd() { return g_det; }
+const ObdAddr   &pollerObdStored() { return g_stored; }
 uint32_t pollerRxDropped() { return g_rxDropped; }
 
 static const char *twaiStateName(twai_state_t s) {
@@ -362,11 +447,11 @@ void pollerPrintDebug() {
     Serial.println("-- twai: status unavailable");
   } else {
     Serial.printf("-- twai %s tec=%lu rec=%lu tx_q=%lu tx_fail=%lu bus_err=%lu "
-                  "arb_lost=%lu | req 0x%03lX own_tx=%lu\n",
+                  "arb_lost=%lu | req 0x%lX own_tx=%lu\n",
                   twaiStateName(st.state), (unsigned long)st.tx_error_counter,
                   (unsigned long)st.rx_error_counter, (unsigned long)st.msgs_to_tx,
                   (unsigned long)st.tx_failed_count, (unsigned long)st.bus_error_count,
-                  (unsigned long)st.arb_lost_count, (unsigned long)g_reqId,
+                  (unsigned long)st.arb_lost_count, (unsigned long)planReqId(),
                   (unsigned long)g_ownTx);
   }
   char line[200];
@@ -382,9 +467,12 @@ void pollerPrintDebug() {
   Serial.printf("%s%s\n", line, any ? "" : " none");
   const uint32_t nowMs = millis(), tot = g_dbgTotal;
   const uint32_t dt = nowMs - g_dbgTotalLastMs;
-  Serial.printf("-- rx total %lu (%lu fps) | pad 0x%02X | %s\n", (unsigned long)tot,
+  Serial.printf("-- rx total %lu (%lu fps) | pad 0x%02X | %s %s%s%s\n",
+                (unsigned long)tot,
                 dt ? (unsigned long)((tot - g_dbgTotalLast) * 1000UL / dt) : 0UL,
-                g_pad, g_ext ? "29-bit" : "11-bit");
+                g_pad, obdProtoName(g_det.a.proto),
+                g_det.manual ? "MANUAL" : g_det.locked ? "locked" : "detecting",
+                g_det.fromNvs ? " (nvs)" : "", g_det.bothSeen ? " BOTH-ANSWER" : "");
   g_dbgTotalLast = tot;
   g_dbgTotalLastMs = nowMs;
   const uint8_t hn = g_dbgHiN;

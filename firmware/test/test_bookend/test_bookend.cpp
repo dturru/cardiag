@@ -211,6 +211,11 @@ struct Ecu {
   int mfLen;
   int fcSeen;
   int requests;
+  // Addressing the simulated ECU answers on. Default (zero) = 11-bit 0x7E8.
+  uint32_t respId;
+  bool     respExtd;
+  uint32_t fcId, reqId;          // last Flow Control / request id seen
+  bool     fcExtd, reqExtd;
 };
 
 static void push(Ecu &e, uint32_t at, const uint8_t *d) {
@@ -223,13 +228,17 @@ static void push(Ecu &e, uint32_t at, const uint8_t *d) {
 static void respond(Ecu &e, const BookendTx &tx, uint32_t now) {
   if (e.silent) return;
   const uint32_t at = now + (uint32_t)e.latencyMs;
-  if (tx.id >= 0x7E0 && tx.id <= 0x7E7) {             // Flow Control
+  if (tx.data[0] == 0x30) {                          // Flow Control
     e.fcSeen++;
+    e.fcId = tx.id;
+    e.fcExtd = tx.extd;
     const uint8_t cf[8] = {0x21, 0x01, 0x35, 0x55, 0x55, 0x55, 0x55, 0x55};
     push(e, at, cf);
     return;
   }
   e.requests++;
+  e.reqId = tx.id;
+  e.reqExtd = tx.extd;
   const uint8_t mode = tx.data[1], pid = tx.data[2];
   if (mode == 0x01 && pid == 0x01) {
     const uint8_t f[8] = {0x06, 0x41, 0x01, 0x83, 0x07, 0x65, 0x00, 0x55};
@@ -253,8 +262,10 @@ static void respond(Ecu &e, const BookendTx &tx, uint32_t now) {
 
 // Run the sequencer to completion; returns ms elapsed.
 static uint32_t run(BookendSeq &s, Ecu &e, uint32_t t0, uint32_t budget,
-                    uint8_t kind = BOOKEND_KIND_START) {
-  bookendSeqStart(s, kind, t0, budget, kT);
+                    uint8_t kind = BOOKEND_KIND_START,
+                    const ObdAddr *addr = nullptr) {
+  bookendSeqStart(s, kind, t0, budget, kT, addr);
+  const uint32_t rid = e.respId ? e.respId : 0x7E8;
   uint8_t lastMode = 0;
   for (uint32_t now = t0; now < t0 + 10000; now++) {
     for (int i = 0; i < e.n;) {
@@ -266,7 +277,7 @@ static uint32_t run(BookendSeq &s, Ecu &e, uint32_t t0, uint32_t budget,
           const uint8_t cf[8] = {0x21, 0x00, 0x00, 0x04, 0x00, 0x55, 0x55, 0x55};
           memcpy(d, cf, 8);
         }
-        bookendSeqOnFrame(s, 0x7E8, d, 8, now);
+        bookendSeqOnFrame(s, rid, d, 8, now, e.respExtd);
         e.q[i] = e.q[--e.n];
       } else {
         i++;
@@ -276,7 +287,7 @@ static uint32_t run(BookendSeq &s, Ecu &e, uint32_t t0, uint32_t budget,
     const BookendAct a = bookendSeqPoll(s, now, &tx);
     if (a == BK_DONE) return now - t0;
     if (a == BK_SEND) {
-      if (tx.id == 0x7DF) lastMode = tx.data[1];
+      if (tx.data[0] != 0x30) lastMode = tx.data[1];
       respond(e, tx, now);
     }
   }
@@ -298,6 +309,59 @@ void test_full_bookend_with_multiframe(void) {
   TEST_ASSERT_EQUAL_HEX16(0x0400, s.d.m06[0].max);
   TEST_ASSERT_EQUAL(2, e.fcSeen);
   TEST_ASSERT_EQUAL(5, e.requests);                    // 01/01, 03, 07, 06/00, 06/01
+  TEST_ASSERT_EQUAL_HEX32(0x7DF, e.reqId);             // 11-bit path unchanged
+  TEST_ASSERT_FALSE(e.reqExtd);
+  TEST_ASSERT_EQUAL_HEX32(0x7E0, e.fcId);
+  TEST_ASSERT_FALSE(e.fcExtd);
+}
+
+// The same read against a 29-bit ECU at the Civic's address 0x0E: requests go
+// to 0x18DB33F1, Flow Control to 0x18DA0EF1 (NOT ISO's 0x18DA10F1), and the
+// responder is slot 0 -- so its Mode 01 PID 01 is the engine's.
+void test_full_bookend_29bit_multiframe_flow_control(void) {
+  static BookendSeq s;
+  Ecu e = {};
+  e.latencyMs = 10;
+  e.respId = 0x18DAF10E;
+  e.respExtd = true;
+  ObdAddr a = {};
+  a.proto = OBD_PROTO_29;
+  a.n = 1;
+  a.resp[0] = 0x0E;
+  run(s, e, 1000, 5000, BOOKEND_KIND_START, &a);
+  TEST_ASSERT_TRUE(s.finished);
+  TEST_ASSERT_EQUAL_HEX8(BOOKEND_F_COMPLETE, s.d.flags);
+  TEST_ASSERT_EQUAL_HEX8(0x83, s.d.pid01[0]);
+  TEST_ASSERT_EQUAL_UINT8(3, s.d.nStored);             // via FF + CF + FC
+  TEST_ASSERT_EQUAL_UINT8(0, s.d.stored[0].ecu);
+  TEST_ASSERT_EQUAL_HEX16(0x0135, s.d.stored[2].dtc);
+  TEST_ASSERT_EQUAL_UINT8(1, s.d.nM06);
+  TEST_ASSERT_EQUAL(2, e.fcSeen);
+  TEST_ASSERT_EQUAL_HEX32(0x18DA0EF1, e.fcId);
+  TEST_ASSERT_TRUE(e.fcExtd);
+  TEST_ASSERT_EQUAL_HEX32(0x18DB33F1, e.reqId);
+  TEST_ASSERT_TRUE(e.reqExtd);
+}
+
+// 29-bit: an 11-bit reply (and a 29-bit frame that is not an OBD reply) is not
+// this protocol's and is ignored; an unknown 29-bit responder is learned.
+void test_29bit_ignores_11bit_and_learns_responders(void) {
+  static BookendSeq s;
+  ObdAddr a = {};
+  a.proto = OBD_PROTO_29;
+  bookendSeqStart(s, BOOKEND_KIND_START, 0, 5000, kT, &a);
+  BookendTx tx;
+  TEST_ASSERT_EQUAL(BK_SEND, bookendSeqPoll(s, 0, &tx));
+  TEST_ASSERT_EQUAL_HEX32(0x18DB33F1, tx.id);
+  const uint8_t f[8] = {0x06, 0x41, 0x01, 0x83, 0x07, 0x65, 0x00, 0x55};
+  bookendSeqOnFrame(s, 0x7E8, f, 8, 5, false);
+  bookendSeqOnFrame(s, 0x18DB33F1, f, 8, 6, true);
+  TEST_ASSERT_FALSE(s.any);
+  bookendSeqOnFrame(s, 0x18DAF11A, f, 8, 7, true);     // first heard = slot 0
+  TEST_ASSERT_TRUE(s.any);
+  TEST_ASSERT_EQUAL_UINT8(1, s.addr.n);
+  TEST_ASSERT_EQUAL_HEX8(0x1A, s.addr.resp[0]);
+  TEST_ASSERT_TRUE(s.pid01Ecu0);
   TEST_ASSERT_TRUE(bookendSeqShouldWrite(s, nullptr));
 }
 
@@ -414,6 +478,8 @@ void test_pid01_only_from_ecu0(void) {
 
 int main(int, char **) {
   UNITY_BEGIN();
+  RUN_TEST(test_full_bookend_29bit_multiframe_flow_control);
+  RUN_TEST(test_29bit_ignores_11bit_and_learns_responders);
   RUN_TEST(test_shared_vector);
   RUN_TEST(test_carhub_bookend_vector);
   RUN_TEST(test_wire_big_endian_to_disk_little_endian);
