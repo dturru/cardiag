@@ -36,3 +36,6 @@ firmware/sdkconfig.esp32-*
 hardware/vendor-*
 # byte-identical copy of the vendor original (verified by md5 2026-09-22)
 hardware/bolton_template.sch
+
+# pio `log2file` monitor filter output
+firmware/logs/
